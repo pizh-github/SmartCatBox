@@ -15,6 +15,7 @@ class VL6180X {
 
   uint8_t readRangeSingle();
   uint8_t rangeStatus() const { return lastRangeStatus; }
+  bool busErrorOccurred() const { return lastBusError; }
 
   void setAddress(uint8_t newAddress);
   uint8_t address() const { return i2cAddress; }
@@ -58,4 +59,5 @@ class VL6180X {
   uint16_t ioTimeout = 100;
   bool didTimeout = false;
   bool busError = false;
+  bool lastBusError = false;
 };

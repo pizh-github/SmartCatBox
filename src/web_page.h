@@ -162,13 +162,14 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     <div class="card">
       <h2>HTTP 远程调试</h2>
       <div class="row">
+        <button class="secondary" id="toggleTelemetry">开启遥测</button>
         <button class="secondary" id="scanI2c">I2C 扫描</button>
         <button class="secondary" id="refreshLogs">刷新日志</button>
         <button class="secondary" id="rebootBtn">重启设备</button>
       </div>
       <style>#logs { max-height: 320px; }</style>
       <pre id="logs">加载中…</pre>
-      <p class="hint">日志每秒自动刷新并与串口输出同步。接口：/api/status、/api/config、/api/fan、/api/logs、/api/ota、/api/wifi/scan、/api/i2c-scan</p>
+      <p class="hint">遥测日志默认关闭；点击“开启遥测”后每秒记录一条距离/状态/风速信息，日志最多保留 1000 条。日志每秒自动刷新并与串口输出同步。接口：/api/status、/api/config、/api/fan、/api/logs、/api/ota、/api/telemetry、/api/wifi/scan、/api/i2c-scan</p>
     </div>
   </div>
 </main>
@@ -331,6 +332,7 @@ function renderStatus(s) {
 
   $('stateName').textContent = STATE_NAMES[s.state] || s.state;
   $('fwVersion').textContent = s.version || '--';
+  $('toggleTelemetry').textContent = s.telemetryEnabled ? '关闭遥测' : '开启遥测';
   $('fanPct').textContent = s.fanPct + '%';
   $('catPresent').textContent = s.catPresent ? '是' : '否';
   $('thresholdNow').textContent = s.thresholdMm + ' mm';
@@ -512,6 +514,16 @@ $('uploadOta').addEventListener('click', () => {
   };
 
   xhr.send(fd);
+});
+
+$('toggleTelemetry').addEventListener('click', async () => {
+  const target = lastStatus ? !lastStatus.telemetryEnabled : true;
+  try {
+    await postJson('/api/telemetry', { enabled: target });
+    $('toggleTelemetry').textContent = target ? '关闭遥测' : '开启遥测';
+    toast(target ? '遥测日志已开启' : '遥测日志已关闭', 'ok');
+    loadLogs();
+  } catch (e) { toast('切换遥测失败：' + e.message, 'bad'); }
 });
 
 $('scanI2c').addEventListener('click', async () => {

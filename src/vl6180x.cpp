@@ -152,19 +152,23 @@ void VL6180X::setScaling(uint8_t newScaling) {
 
 uint8_t VL6180X::readRangeSingle() {
   didTimeout = false;
+  lastBusError = false;
   lastRangeStatus = 0xFF;
 
   writeReg(SYSRANGE_START, 0x01);
+  if (busError) {
+    lastBusError = true;
+    return 255;
+  }
 
   const uint32_t start = millis();
   while ((readReg(RESULT_INTERRUPT_STATUS_GPIO) & 0x07) != 0x04) {
     if (busError) {
-      lastRangeStatus = 0xFF;
+      lastBusError = true;
       return 255;
     }
     if (ioTimeout > 0 && (millis() - start) > ioTimeout) {
       didTimeout = true;
-      lastRangeStatus = 0xFF;
       return 255;
     }
     delay(1);
@@ -173,6 +177,7 @@ uint8_t VL6180X::readRangeSingle() {
   const uint8_t range = readReg(RESULT_RANGE_VAL);
   lastRangeStatus = readReg(RESULT_RANGE_STATUS) >> 4;
   writeReg(SYSTEM_INTERRUPT_CLEAR, 0x01);
+  if (busError) lastBusError = true;
   return static_cast<uint8_t>(range * scaling);
 }
 

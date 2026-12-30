@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 // 固件与网络服务
 // ---------------------------------------------------------------------------
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.0.2"
 #define HTTP_PORT 80
 #define MDNS_HOSTNAME "catbox"  // 局域网访问 http://catbox.local
 
@@ -46,8 +46,9 @@
 // ---------------------------------------------------------------------------
 // I2C / VL6180X
 // ---------------------------------------------------------------------------
-#define I2C_CLOCK_HZ 100000
-#define SENSOR_TIMEOUT_MS 100
+#define I2C_CLOCK_HZ 50000
+#define SENSOR_TIMEOUT_MS 120
+#define SENSOR_READ_ATTEMPTS 3
 
 // ---------------------------------------------------------------------------
 // 风扇 PWM（4pin 风扇标准 25kHz）
@@ -71,7 +72,9 @@
 #define DEFAULT_SAMPLE_INTERVAL_MS 100 // 传感器采样周期
 
 // 调试日志保留条数
-#define LOG_CAPACITY 200
+#define LOG_CAPACITY 1000
 
-// 遥测日志间隔（毫秒），0 表示关闭；日志会同时输出到串口和 HTTP /api/logs
+// 遥测日志（距离/状态/风速）间隔（毫秒），0 表示禁用遥测
 #define LOG_TELEMETRY_INTERVAL_MS 1000
+// 启动时是否默认开启遥测日志（0=默认关闭，需在网页点击“开启遥测”；1=默认开启）
+#define LOG_TELEMETRY_DEFAULT_ENABLED 0

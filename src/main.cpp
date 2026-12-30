@@ -46,6 +46,10 @@ static bool otaStarted = false;
 static bool otaUploadOk = false;
 static size_t otaUploadSize = 0;
 
+// 遥测日志开关（默认由 config.h 的 LOG_TELEMETRY_DEFAULT_ENABLED 决定）
+static bool telemetryEnabled = (LOG_TELEMETRY_DEFAULT_ENABLED != 0);
+static uint32_t lastTelemetryMs = 0;
+
 // 传感器与测距状态
 static bool sensorPresent = false;
 static bool rangeValid = false;
@@ -54,6 +58,8 @@ static int lastRawDistance = -1;
 static int filteredDistance = -1;
 static int lastValidDistance = -1;
 static uint8_t lastRangeStatus = 0xFF;
+static const char *rangeErrorText = "none";
+static const char *lastLoggedRangeError = "none";
 static uint32_t lastValidMs = 0;
 static uint32_t lastSampleMs = 0;
 static int filterBuf[3] = {0, 0, 0};
@@ -197,29 +203,76 @@ static int medianOfFilter() {
   return values[1];
 }
 
+static String scanI2CBus() {
+  String found;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      if (found.length() > 0) found += ", ";
+      char buf[8];
+      snprintf(buf, sizeof(buf), "0x%02X", addr);
+      found += buf;
+    }
+  }
+  return found;
+}
+
 static void setupSensor() {
+  // Wire.begin 内部已启用 I2C 上拉；若模块没有板载上拉，建议再外接 4.7kΩ 到 3.3V
   Wire.begin(PIN_SDA, PIN_SCL);
   Wire.setClock(I2C_CLOCK_HZ);
   sensor.setTimeout(SENSOR_TIMEOUT_MS);
+
+  String found = scanI2CBus();
+  addLog("启动 I2C 扫描：" + (found.length() > 0 ? found : String("未发现任何设备")));
 
   sensorPresent = sensor.init();
   if (sensorPresent) {
     addLog("VL6180X 初始化成功（I2C 0x29）");
   } else {
-    addLog("未检测到 VL6180X，请检查 I2C 接线和 3.3V 供电");
+    if (found.indexOf("0x29") >= 0) {
+      addLog("I2C 上发现 0x29，但 VL6180X 初始化失败，请检查供电电压和模块型号");
+    } else {
+      addLog("未检测到 VL6180X：请测量模块 VCC-GND 是否有 3.3V，确认 GND 共地、SDA=GPIO1、SCL=GPIO0");
+    }
   }
 }
 
 static void sampleSensor(uint32_t now) {
   if (!sensorPresent) return;
 
-  uint8_t raw = sensor.readRangeSingle();
-  bool timeout = sensor.timeoutOccurred();
-  uint8_t status = sensor.rangeStatus();
+  uint8_t raw = 255;
+  uint8_t status = 0xFF;
+  bool timeout = false;
+  bool busErr = false;
+  bool responded = false;
+
+  for (int attempt = 0; attempt < SENSOR_READ_ATTEMPTS; attempt++) {
+    raw = sensor.readRangeSingle();
+    timeout = sensor.timeoutOccurred();
+    busErr = sensor.busErrorOccurred();
+    status = sensor.rangeStatus();
+    if (!timeout && !busErr) {
+      responded = true;
+      break;
+    }
+    if (busErr && attempt + 1 < SENSOR_READ_ATTEMPTS) {
+      // 尝试恢复 I2C 总线，再重新开始一次测量
+      Wire.end();
+      delay(2);
+      Wire.begin(PIN_SDA, PIN_SCL);
+      Wire.setClock(I2C_CLOCK_HZ);
+      delay(5);
+      continue;
+    }
+    break;
+  }
+
   lastRangeStatus = status;
 
-  bool ok = !timeout && status == 0;
+  bool ok = responded && status == 0;
   if (ok) {
+    rangeErrorText = "none";
     lastRawDistance = raw;
     lastValidDistance = raw;
     lastValidMs = now;
@@ -235,14 +288,22 @@ static void sampleSensor(uint32_t now) {
     }
   } else {
     rangeValid = false;
-    if (sensorWasValid) {
-      String reason;
-      if (timeout) {
-        reason = "读取超时";
-      } else {
-        reason = "状态码 " + String(status);
-      }
+    String reason;
+    if (timeout) {
+      rangeErrorText = "timeout";
+      reason = "读取超时";
+    } else if (busErr) {
+      rangeErrorText = "i2c_error";
+      reason = "I2C 通信失败";
+    } else {
+      rangeErrorText = "range_status";
+      reason = "状态码 " + String(status);
+    }
+    if (strcmp(rangeErrorText, lastLoggedRangeError) != 0) {
       addLog("测距无效（" + reason + "）");
+      lastLoggedRangeError = rangeErrorText;
+    }
+    if (sensorWasValid) {
       sensorWasValid = false;
     }
   }
@@ -380,7 +441,15 @@ static void sendJson(int code, JsonDocument &doc) {
   out.reserve(1024);
   serializeJson(doc, out);
   server.sendHeader("Cache-Control", "no-store");
-  server.send(code, "application/json; charset=utf-8", out);
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(code, "application/json; charset=utf-8", "");
+  const size_t chunkSize = 1024;
+  for (size_t offset = 0; offset < out.length(); offset += chunkSize) {
+    size_t len = out.length() - offset;
+    if (len > chunkSize) len = chunkSize;
+    server.sendContent(out.c_str() + offset, len);
+    delay(1);
+  }
 }
 
 static void sendError(int code, const String &message) {
@@ -388,6 +457,31 @@ static void sendError(int code, const String &message) {
   doc["ok"] = false;
   doc["error"] = message;
   sendJson(code, doc);
+}
+
+static void logTelemetry();
+
+static String jsonEscape(const String &input) {
+  String out;
+  out.reserve(input.length() + 8);
+  for (size_t i = 0; i < input.length(); i++) {
+    char c = input[i];
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if (static_cast<unsigned char>(c) < 0x20) {
+      out += ' ';
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 static String currentIp() {
@@ -404,6 +498,7 @@ static void buildStatus(JsonDocument &doc) {
   doc["rawDistanceMm"] = lastRawDistance;
   doc["rangeValid"] = rangeValid;
   doc["rangeStatus"] = lastRangeStatus;
+  doc["rangeError"] = rangeErrorText;
   doc["sensorPresent"] = sensorPresent;
   doc["sensorOk"] = sensorOk;
   doc["lastValidAgeMs"] = (lastValidMs == 0) ? -1L : static_cast<long>(now - lastValidMs);
@@ -412,10 +507,14 @@ static void buildStatus(JsonDocument &doc) {
   doc["state"] = stateName();
   doc["mode"] = cfg.mode;
   doc["fanPct"] = currentFanPct;
+  doc["fanPinDuty"] = ((100 - currentFanPct) * 255 + 50) / 100;
   doc["thresholdMm"] = cfg.thresholdMm;
   doc["sampleIntervalMs"] = cfg.sampleIntervalMs;
   doc["uptimeMs"] = now;
   doc["apMode"] = apMode;
+  doc["telemetryEnabled"] = telemetryEnabled;
+  doc["telemetryIntervalMs"] = LOG_TELEMETRY_INTERVAL_MS;
+  doc["logCapacity"] = LOG_CAPACITY;
   doc["wifiStatus"] = static_cast<int>(WiFi.status());
   doc["staticIp"] = static_cast<bool>(USE_STATIC_IP);
   doc["wifiSsid"] = apMode ? String(AP_SSID) : WiFi.SSID();
@@ -431,7 +530,19 @@ static void buildStatus(JsonDocument &doc) {
 // ---------------------------------------------------------------------------
 static void handleRoot() {
   server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html; charset=utf-8", "");
+
+  const size_t total = strlen_P(INDEX_HTML);
+  const size_t chunkSize = 1024;
+  size_t offset = 0;
+  while (offset < total) {
+    size_t len = total - offset;
+    if (len > chunkSize) len = chunkSize;
+    server.sendContent_P(INDEX_HTML + offset, len);
+    offset += len;
+    delay(2);
+  }
 }
 
 static void handleStatus() {
@@ -565,16 +676,49 @@ static void handleFan() {
 }
 
 static void handleLogs() {
-  JsonDocument doc;
-  doc["ok"] = true;
-  doc["count"] = logCount;
-  doc["capacity"] = LOG_CAPACITY;
-  JsonArray logs = doc["logs"].to<JsonArray>();
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json; charset=utf-8", "");
+
+  String buf;
+  buf.reserve(1200);
+  buf = "{\"ok\":true,\"count\":" + String(logCount) +
+        ",\"capacity\":" + String(LOG_CAPACITY) + ",\"logs\":[";
   int start = (logHead - logCount + LOG_CAPACITY) % LOG_CAPACITY;
   for (int i = 0; i < logCount; i++) {
-    logs.add(logRing[(start + i) % LOG_CAPACITY]);
+    if (i > 0) buf += ",";
+    buf += "\"";
+    buf += jsonEscape(logRing[(start + i) % LOG_CAPACITY]);
+    buf += "\"";
+    if (buf.length() >= 1024) {
+      server.sendContent(buf);
+      buf = "";
+      delay(1);
+    }
   }
-  sendJson(200, doc);
+  buf += "]}";
+  server.sendContent(buf);
+  delay(1);
+}
+
+static void handleTelemetry() {
+  JsonDocument doc;
+  if (!readJsonBody(doc)) {
+    sendError(400, "请求体不是有效 JSON");
+    return;
+  }
+  if (doc["enabled"].isNull()) {
+    sendError(400, "需要 enabled 字段（true/false）");
+    return;
+  }
+  telemetryEnabled = doc["enabled"] | false;
+  lastTelemetryMs = millis();
+  addLog(String("遥测日志已") + (telemetryEnabled ? "开启" : "关闭"));
+  if (telemetryEnabled) logTelemetry();
+
+  JsonDocument out;
+  buildStatus(out);
+  sendJson(200, out);
 }
 
 static void handleI2cScan() {
@@ -592,7 +736,7 @@ static void handleI2cScan() {
       found += buf;
     }
   }
-  addLog("I2C 扫描完成：" + (found.length() > 0 ? found : String("未发现设备")));
+  addLog("I2C 扫描完成：" + (found.length() > 0 ? found : String("未发现设备（检查 3.3V 供电、共地和 SDA/SCL 接线）")));
   sendJson(200, doc);
 }
 
@@ -871,7 +1015,8 @@ static void logBootSummary() {
   addLog("Wi-Fi 配置：SSID=" + String(WIFI_SSID) +
          "，固定IP=" + String(USE_STATIC_IP ? "开启" : "关闭"));
   if (LOG_TELEMETRY_INTERVAL_MS > 0) {
-    addLog("遥测日志间隔：" + String(LOG_TELEMETRY_INTERVAL_MS) + "ms");
+    addLog("遥测日志间隔：" + String(LOG_TELEMETRY_INTERVAL_MS) +
+           "ms，默认状态：" + String(telemetryEnabled ? "开启" : "关闭"));
   }
 }
 
@@ -882,11 +1027,12 @@ static void logTelemetry() {
   } else if (rangeValid) {
     msg += String(filteredDistance) + "mm(原始" + String(lastRawDistance) + "mm)";
   } else {
-    msg += "无效(状态码" + String(lastRangeStatus) + ")";
+    msg += "无效(状态码" + String(lastRangeStatus) + ",原因=" + String(rangeErrorText) + ")";
   }
   msg += "，猫=" + String(catStable ? "在位" : "无");
   msg += "，状态=" + String(stateNameCN()) + "(" + stateName() + ")";
-  msg += "，风速=" + String(currentFanPct) + "%";
+  msg += "，风速=" + String(currentFanPct) + "%(GPIO占空比=" +
+         String(((100 - currentFanPct) * 255 + 50) / 100) + "/255)";
   addLog(msg);
 }
 
@@ -918,6 +1064,7 @@ void setup() {
   server.on("/api/i2c-scan", HTTP_GET, handleI2cScan);
   server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
   server.on("/api/ota", HTTP_POST, handleOtaFinish, handleOtaUpload);
+  server.on("/api/telemetry", HTTP_POST, handleTelemetry);
   server.on("/api/reboot", HTTP_POST, handleReboot);
 
   server.onNotFound([]() {
@@ -927,6 +1074,7 @@ void setup() {
   server.begin();
   stateSince = millis();
   lastSampleMs = millis();
+  lastTelemetryMs = millis();
   addLog("HTTP 服务已启动，端口 " + String(HTTP_PORT));
   applyControl(millis());
 }
@@ -938,9 +1086,9 @@ void loop() {
   logWifiDisconnectEvents();
 
   if (sensorPresent && (now - lastSampleMs) >= cfg.sampleIntervalMs) {
-    lastSampleMs = now;
     sampleSensor(now);
-    updateCatDetection(now);
+    lastSampleMs = millis();
+    updateCatDetection(lastSampleMs);
   }
 
   static uint32_t lastControlMs = 0;
@@ -950,8 +1098,7 @@ void loop() {
   }
 
 #if LOG_TELEMETRY_INTERVAL_MS > 0
-  static uint32_t lastTelemetryMs = 0;
-  if ((now - lastTelemetryMs) >= LOG_TELEMETRY_INTERVAL_MS) {
+  if (telemetryEnabled && (now - lastTelemetryMs) >= LOG_TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
     logTelemetry();
   }
