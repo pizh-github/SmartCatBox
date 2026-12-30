@@ -18,11 +18,11 @@
 // ---------------------------------------------------------------------------
 #define WIFI_SSID "20#702_2.4G"
 #define WIFI_PASSWORD "18056331291"
-#define WIFI_CONNECT_TIMEOUT_MS 8000
+#define WIFI_CONNECT_TIMEOUT_MS 20000
 
 // 固定 IP（连接路由器 Wi-Fi 时使用，1=启用，0=使用路由器 DHCP）
 #define USE_STATIC_IP 1
-#define STATIC_IP      192, 168, 10, 30   // 设备固定 IP
+#define STATIC_IP      192, 168, 10, 22   // 设备固定 IP
 #define STATIC_GATEWAY 192, 168, 10, 1    // 路由器网关
 #define STATIC_SUBNET  255, 255, 255, 0   // 子网掩码
 #define STATIC_DNS     192, 168, 10, 1    // DNS
@@ -72,3 +72,6 @@
 
 // 调试日志保留条数
 #define LOG_CAPACITY 200
+
+// 遥测日志间隔（毫秒），0 表示关闭；日志会同时输出到串口和 HTTP /api/logs
+#define LOG_TELEMETRY_INTERVAL_MS 1000

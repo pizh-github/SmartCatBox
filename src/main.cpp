@@ -8,6 +8,7 @@
 
 #include <ArduinoJson.h>
 #include <ESPmDNS.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <Wire.h>
@@ -39,6 +40,11 @@ static WebServer server(HTTP_PORT);
 
 static bool apMode = false;
 static uint32_t rebootAt = 0;
+
+// OTA 升级状态
+static bool otaStarted = false;
+static bool otaUploadOk = false;
+static size_t otaUploadSize = 0;
 
 // 传感器与测距状态
 static bool sensorPresent = false;
@@ -281,6 +287,23 @@ static const char *stateName() {
   }
 }
 
+static const char *stateNameCN() {
+  if (cfg.mode == "off") return "关闭";
+  if (cfg.mode == "manual") return "手动";
+  if (!sensorPresent) return "无传感器";
+  switch (autoState) {
+    case AutoState::CAT_PRESENT:
+      return "猫在位";
+    case AutoState::LEAVE_DELAY:
+      return "离开延时";
+    case AutoState::BOOST:
+      return "高速排风";
+    case AutoState::IDLE:
+    default:
+      return "低速待机";
+  }
+}
+
 static void setAutoState(AutoState next, uint32_t now, const char *logText) {
   if (autoState == next) return;
   autoState = next;
@@ -393,6 +416,8 @@ static void buildStatus(JsonDocument &doc) {
   doc["sampleIntervalMs"] = cfg.sampleIntervalMs;
   doc["uptimeMs"] = now;
   doc["apMode"] = apMode;
+  doc["wifiStatus"] = static_cast<int>(WiFi.status());
+  doc["staticIp"] = static_cast<bool>(USE_STATIC_IP);
   doc["wifiSsid"] = apMode ? String(AP_SSID) : WiFi.SSID();
   doc["ip"] = currentIp();
   doc["rssi"] = apMode ? 0 : WiFi.RSSI();
@@ -476,8 +501,12 @@ static void handleConfig() {
     autoState = AutoState::IDLE;
     stateSince = millis();
   }
-  addLog("配置已更新：阈值 " + String(cfg.thresholdMm) + "mm，低速 " +
-         String(cfg.lowSpeed) + "%，高速 " + String(cfg.highSpeed) + "%");
+  addLog("配置已更新：mode=" + cfg.mode + "，阈值=" + String(cfg.thresholdMm) +
+         "mm，低速=" + String(cfg.lowSpeed) + "%，高速=" + String(cfg.highSpeed) +
+         "%，猫在位=" + String(cfg.catSpeed) + "%，离开延时=" +
+         String(cfg.leaveDelayMs / 1000) + "s，高速持续=" +
+         String(cfg.highDurationMs / 1000) + "s，去抖=" + String(cfg.debounceMs) +
+         "ms，采样=" + String(cfg.sampleIntervalMs) + "ms");
   applyControl(millis());
 
   JsonDocument out;
@@ -538,6 +567,8 @@ static void handleFan() {
 static void handleLogs() {
   JsonDocument doc;
   doc["ok"] = true;
+  doc["count"] = logCount;
+  doc["capacity"] = LOG_CAPACITY;
   JsonArray logs = doc["logs"].to<JsonArray>();
   int start = (logHead - logCount + LOG_CAPACITY) % LOG_CAPACITY;
   for (int i = 0; i < logCount; i++) {
@@ -550,12 +581,18 @@ static void handleI2cScan() {
   JsonDocument doc;
   doc["ok"] = true;
   JsonArray addresses = doc["addresses"].to<JsonArray>();
+  String found;
   for (uint8_t addr = 1; addr < 127; addr++) {
     Wire.beginTransmission(addr);
     if (Wire.endTransmission() == 0) {
       addresses.add(addr);
+      if (found.length() > 0) found += ", ";
+      char buf[8];
+      snprintf(buf, sizeof(buf), "0x%02X", addr);
+      found += buf;
     }
   }
+  addLog("I2C 扫描完成：" + (found.length() > 0 ? found : String("未发现设备")));
   sendJson(200, doc);
 }
 
@@ -577,7 +614,63 @@ static void handleWifiScan() {
   sendJson(200, doc);
 }
 
+static void handleOtaUpload() {
+  HTTPUpload &upload = server.upload();
+
+  if (upload.status == UPLOAD_FILE_START) {
+    otaStarted = false;
+    otaUploadOk = false;
+    otaUploadSize = 0;
+    addLog("开始接收 OTA 固件：" + upload.filename);
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      addLog("OTA 初始化失败：" + String(Update.errorString()));
+    } else {
+      otaStarted = true;
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (otaStarted) {
+      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        addLog("OTA 写入失败：" + String(Update.errorString()));
+        Update.abort();
+        otaStarted = false;
+      }
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (otaStarted) {
+      if (Update.end(true)) {
+        otaUploadOk = true;
+        otaUploadSize = upload.totalSize;
+        addLog("OTA 固件接收完成：" + String(upload.totalSize) + " 字节");
+      } else {
+        addLog("OTA 完成失败：" + String(Update.errorString()));
+        Update.abort();
+      }
+    }
+    otaStarted = false;
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    otaStarted = false;
+    otaUploadOk = false;
+    addLog("OTA 上传被中止");
+  }
+}
+
+static void handleOtaFinish() {
+  if (!otaUploadOk) {
+    sendError(500, "OTA 升级失败：" + String(Update.errorString()));
+    return;
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["size"] = otaUploadSize;
+  doc["message"] = "固件上传完成，设备即将重启";
+  sendJson(200, doc);
+  addLog("OTA 上传成功：" + String(otaUploadSize) + " 字节，1.5 秒后重启");
+  rebootAt = millis() + 1500;
+}
+
 static void handleReboot() {
+  addLog("收到 HTTP 重启请求");
   JsonDocument doc;
   doc["ok"] = true;
   sendJson(200, doc);
@@ -587,40 +680,170 @@ static void handleReboot() {
 // ---------------------------------------------------------------------------
 // Wi-Fi
 // ---------------------------------------------------------------------------
+static volatile uint32_t wifiDisconnectSeq = 0;
+static volatile int wifiDisconnectReason = 0;
+static uint32_t wifiDisconnectLoggedSeq = 0;
+
+static const char *wifiReasonText(int reason) {
+  switch (reason) {
+    case 2: return "AUTH_EXPIRE";
+    case 3: return "AUTH_LEAVE";
+    case 4: return "ASSOC_EXPIRE";
+    case 8: return "ASSOC_LEAVE";
+    case 14: return "MIC_FAILURE";
+    case 15: return "4WAY_HANDSHAKE_TIMEOUT";
+    case 16: return "GROUP_KEY_UPDATE_TIMEOUT";
+    case 17: return "IE_IN_4WAY_DIFFERS";
+    case 18: return "GROUP_CIPHER_INVALID";
+    case 19: return "PAIRWISE_CIPHER_INVALID";
+    case 20: return "AKMP_INVALID";
+    case 24: return "CIPHER_SUITE_REJECTED";
+    case 200: return "BEACON_TIMEOUT";
+    case 201: return "NO_AP_FOUND";
+    case 202: return "AUTH_FAIL";
+    case 203: return "ASSOC_FAIL";
+    case 204: return "HANDSHAKE_TIMEOUT";
+    case 205: return "CONNECTION_FAIL";
+    default: return "UNKNOWN";
+  }
+}
+
+static const char *wifiReasonHint(int reason) {
+  switch (reason) {
+    case 2:
+    case 14:
+    case 15:
+    case 202:
+    case 204:
+      return "（通常是 Wi-Fi 密码错误或认证失败）";
+    case 3:
+    case 4:
+    case 8:
+      return "（AP 断开连接，可能信号弱或路由器主动踢出）";
+    case 200:
+    case 201:
+      return "（没找到 AP 或信号太弱）";
+    case 203:
+    case 205:
+      return "（关联/连接失败，检查距离、信道和路由器设置）";
+    default:
+      return "";
+  }
+}
+
+static void logWifiDisconnectEvents() {
+  if (wifiDisconnectSeq == 0 || wifiDisconnectSeq == wifiDisconnectLoggedSeq) return;
+  wifiDisconnectLoggedSeq = wifiDisconnectSeq;
+  int reason = wifiDisconnectReason;
+  addLog("Wi-Fi 断开事件：reason=" + String(reason) + " (" +
+         wifiReasonText(reason) + ")" + wifiReasonHint(reason));
+}
+
+static const char *wifiStatusText(wl_status_t status) {
+  switch (status) {
+    case WL_IDLE_STATUS:
+      return "IDLE";
+    case WL_NO_SSID_AVAIL:
+      return "NO_SSID_AVAIL（找不到该 SSID）";
+    case WL_SCAN_COMPLETED:
+      return "SCAN_COMPLETED";
+    case WL_CONNECTED:
+      return "CONNECTED";
+    case WL_CONNECT_FAILED:
+      return "CONNECT_FAILED（密码错误或认证失败）";
+    case WL_CONNECTION_LOST:
+      return "CONNECTION_LOST";
+    case WL_DISCONNECTED:
+      return "DISCONNECTED";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+static void logWifiDiagnostics(const String &targetSsid) {
+  int n = WiFi.scanNetworks();
+  bool found = false;
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) == targetSsid) {
+      found = true;
+      int enc = static_cast<int>(WiFi.encryptionType(i));
+      const char *encName = "未知";
+      if (enc == WIFI_AUTH_OPEN) encName = "开放";
+      else if (enc == WIFI_AUTH_WEP) encName = "WEP";
+      else if (enc == WIFI_AUTH_WPA_PSK) encName = "WPA-PSK";
+      else if (enc == WIFI_AUTH_WPA2_PSK) encName = "WPA2-PSK";
+      else if (enc == WIFI_AUTH_WPA_WPA2_PSK) encName = "WPA/WPA2-PSK";
+      else if (enc == WIFI_AUTH_WPA3_PSK) encName = "WPA3-PSK";
+      else if (enc == WIFI_AUTH_WPA2_WPA3_PSK) encName = "WPA2/WPA3-PSK";
+      addLog("扫描到目标 Wi-Fi：RSSI " + String(WiFi.RSSI(i)) + " dBm，信道 " +
+             String(WiFi.channel(i)) + "，加密类型 " + String(enc) + " (" + encName + ")");
+    }
+  }
+  if (!found) {
+    addLog("未扫描到目标 Wi-Fi，请确认 SSID 正确、路由器为 2.4GHz 且未隐藏");
+  }
+  WiFi.scanDelete();
+}
+
 static void setupWifi() {
   String ssid = WIFI_SSID;
   String pass = WIFI_PASSWORD;
 
+  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      wifiDisconnectReason = static_cast<int>(info.wifi_sta_disconnected.reason);
+      wifiDisconnectSeq++;
+    }
+  });
+
   if (ssid.length() > 0) {
     WiFi.mode(WIFI_STA);
     WiFi.setHostname("SmartCatBox");
+    WiFi.setSleep(false);
 #if USE_STATIC_IP
     if (!WiFi.config(IPAddress(STATIC_IP), IPAddress(STATIC_GATEWAY),
                      IPAddress(STATIC_SUBNET), IPAddress(STATIC_DNS))) {
       addLog("静态 IP 配置失败，改用 DHCP");
     } else {
-      addLog("使用静态 IP：" + IPAddress(STATIC_IP).toString());
+      addLog("使用静态 IP：" + IPAddress(STATIC_IP).toString() +
+             "，网关：" + IPAddress(STATIC_GATEWAY).toString());
     }
 #endif
+    addLog("开始连接 Wi-Fi：" + ssid);
     WiFi.begin(ssid.c_str(), pass.c_str());
 
     uint32_t start = millis();
+    wl_status_t lastStatus = WL_IDLE_STATUS;
     while (WiFi.status() != WL_CONNECTED &&
            (millis() - start) < WIFI_CONNECT_TIMEOUT_MS) {
-      delay(50);
+      wl_status_t st = WiFi.status();
+      if (st != lastStatus) {
+        lastStatus = st;
+        addLog(String("Wi-Fi 状态：") + wifiStatusText(st));
+      }
+      delay(100);
       yield();
     }
 
     if (WiFi.status() == WL_CONNECTED) {
       apMode = false;
       addLog("Wi-Fi 已连接：" + ssid + "，IP " + WiFi.localIP().toString());
+#if USE_STATIC_IP
+      addLog("固定 IP 为 " + IPAddress(STATIC_IP).toString() +
+             "，如页面打不开请确认电脑与路由器处于同一网段");
+#endif
       if (MDNS.begin(MDNS_HOSTNAME)) {
         MDNS.addService("http", "tcp", 80);
         addLog("mDNS 已启动：http://" + String(MDNS_HOSTNAME) + ".local");
       }
       return;
     }
-    addLog("Wi-Fi 连接失败：" + ssid + "，进入热点模式");
+
+    addLog("Wi-Fi 连接失败：" + ssid + "，状态=" + wifiStatusText(WiFi.status()));
+#if USE_STATIC_IP
+    addLog("若怀疑固定 IP 与路由器网段不一致，可先把 USE_STATIC_IP 改为 0 测试 DHCP");
+#endif
+    logWifiDiagnostics(ssid);
   }
 
   apMode = true;
@@ -629,6 +852,42 @@ static void setupWifi() {
   WiFi.softAP(AP_SSID, AP_PASSWORD);
   addLog("热点已启动：" + String(AP_SSID) + " / " + String(AP_PASSWORD) +
          "，地址 http://" + WiFi.softAPIP().toString());
+}
+
+// ---------------------------------------------------------------------------
+// 详细日志
+// ---------------------------------------------------------------------------
+static void logBootSummary() {
+  addLog("引脚配置：SCL=GPIO" + String(PIN_SCL) + "，SDA=GPIO" + String(PIN_SDA) +
+         "，风扇PWM=GPIO" + String(PIN_FAN_PWM));
+  addLog("PWM 配置：" + String(FAN_PWM_FREQ) + "Hz，分辨率 " +
+         String(FAN_PWM_RESOLUTION) + " 位，通道 " + String(FAN_PWM_CHANNEL));
+  addLog("默认参数：mode=" + cfg.mode + "，手动=" + String(cfg.manualSpeed) +
+         "%，低速=" + String(cfg.lowSpeed) + "%，高速=" + String(cfg.highSpeed) +
+         "%，猫在位=" + String(cfg.catSpeed) + "%，阈值=" + String(cfg.thresholdMm) +
+         "mm，离开延时=" + String(cfg.leaveDelayMs / 1000) + "s，高速持续=" +
+         String(cfg.highDurationMs / 1000) + "s，去抖=" + String(cfg.debounceMs) +
+         "ms，采样=" + String(cfg.sampleIntervalMs) + "ms");
+  addLog("Wi-Fi 配置：SSID=" + String(WIFI_SSID) +
+         "，固定IP=" + String(USE_STATIC_IP ? "开启" : "关闭"));
+  if (LOG_TELEMETRY_INTERVAL_MS > 0) {
+    addLog("遥测日志间隔：" + String(LOG_TELEMETRY_INTERVAL_MS) + "ms");
+  }
+}
+
+static void logTelemetry() {
+  String msg = "[遥测] 距离=";
+  if (!sensorPresent) {
+    msg += "无传感器";
+  } else if (rangeValid) {
+    msg += String(filteredDistance) + "mm(原始" + String(lastRawDistance) + "mm)";
+  } else {
+    msg += "无效(状态码" + String(lastRangeStatus) + ")";
+  }
+  msg += "，猫=" + String(catStable ? "在位" : "无");
+  msg += "，状态=" + String(stateNameCN()) + "(" + stateName() + ")";
+  msg += "，风速=" + String(currentFanPct) + "%";
+  addLog(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -644,10 +903,13 @@ void setup() {
 
   addLog("固件启动 v" + String(FW_VERSION));
   addLog("I2C 状态：" + String(sensorPresent ? "VL6180X 在线" : "未发现 VL6180X"));
+  logBootSummary();
 
   setupWifi();
 
   server.on("/", HTTP_GET, handleRoot);
+  server.on("/index.html", HTTP_GET, handleRoot);
+  server.on("/status", HTTP_GET, handleStatus);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/config", HTTP_GET, handleGetConfig);
   server.on("/api/config", HTTP_POST, handleConfig);
@@ -655,6 +917,7 @@ void setup() {
   server.on("/api/logs", HTTP_GET, handleLogs);
   server.on("/api/i2c-scan", HTTP_GET, handleI2cScan);
   server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
+  server.on("/api/ota", HTTP_POST, handleOtaFinish, handleOtaUpload);
   server.on("/api/reboot", HTTP_POST, handleReboot);
 
   server.onNotFound([]() {
@@ -672,6 +935,7 @@ void loop() {
   server.handleClient();
 
   uint32_t now = millis();
+  logWifiDisconnectEvents();
 
   if (sensorPresent && (now - lastSampleMs) >= cfg.sampleIntervalMs) {
     lastSampleMs = now;
@@ -684,6 +948,14 @@ void loop() {
     lastControlMs = now;
     applyControl(now);
   }
+
+#if LOG_TELEMETRY_INTERVAL_MS > 0
+  static uint32_t lastTelemetryMs = 0;
+  if ((now - lastTelemetryMs) >= LOG_TELEMETRY_INTERVAL_MS) {
+    lastTelemetryMs = now;
+    logTelemetry();
+  }
+#endif
 
   if (rebootAt != 0 && static_cast<int32_t>(now - rebootAt) >= 0) {
     Serial.println("重启中…");

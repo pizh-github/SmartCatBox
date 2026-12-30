@@ -43,7 +43,10 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     border-radius: 8px; padding: 8px 10px; width: 100%;
   }
   input[type=range] { padding: 0; accent-color: var(--accent); }
+  input[type=file] { padding: 6px; }
   button { background: #0369a1; border-color: #0284c7; cursor: pointer; width: auto; padding: 9px 14px; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  progress { width: 100%; height: 10px; margin-top: 10px; accent-color: var(--accent); }
   button:hover { background: #0284c7; }
   button.secondary { background: #334155; border-color: #475569; }
   button.secondary:hover { background: #475569; }
@@ -147,14 +150,25 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
     </div>
 
     <div class="card">
+      <h2>固件升级（OTA）</h2>
+      <p class="hint">选择 PlatformIO 编译生成的 <code>.pio/build/esp32c3/firmware.bin</code>，上传完成后设备自动重启。</p>
+      <label for="otaFile">固件文件 (.bin)</label>
+      <input type="file" id="otaFile" accept=".bin">
+      <div class="row" style="margin-top:12px"><button id="uploadOta">上传并升级</button></div>
+      <progress id="otaProgress" max="100" value="0"></progress>
+      <div class="hint" id="otaStatus">未选择文件</div>
+    </div>
+
+    <div class="card">
       <h2>HTTP 远程调试</h2>
       <div class="row">
         <button class="secondary" id="scanI2c">I2C 扫描</button>
         <button class="secondary" id="refreshLogs">刷新日志</button>
         <button class="secondary" id="rebootBtn">重启设备</button>
       </div>
+      <style>#logs { max-height: 320px; }</style>
       <pre id="logs">加载中…</pre>
-      <p class="hint">接口：/api/status、/api/config、/api/fan、/api/logs、/api/wifi/scan、/api/i2c-scan</p>
+      <p class="hint">日志每秒自动刷新并与串口输出同步。接口：/api/status、/api/config、/api/fan、/api/logs、/api/ota、/api/wifi/scan、/api/i2c-scan</p>
     </div>
   </div>
 </main>
@@ -424,14 +438,81 @@ $('calcThreshold').addEventListener('click', () => {
 });
 
 async function loadLogs() {
+  const el = $('logs');
   try {
     const data = await api('/api/logs');
-    $('logs').textContent = (data.logs || []).join('\n') || '暂无日志';
+    const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+    const logs = data.logs || [];
+    const header = '日志 ' + logs.length + '/' + (data.capacity || '-') + ' 条（自动刷新 1s）\n' +
+      '────────────────────────────────────────\n';
+    el.textContent = header + (logs.join('\n') || '暂无日志');
+    if (stick) el.scrollTop = el.scrollHeight;
   } catch (e) {
-    $('logs').textContent = '读取日志失败：' + e.message;
+    el.textContent = '读取日志失败：' + e.message;
   }
 }
 $('refreshLogs').addEventListener('click', loadLogs);
+
+$('otaFile').addEventListener('change', e => {
+  const f = e.target.files[0];
+  $('otaStatus').textContent = f ? ('已选择：' + f.name + '（' + Math.round(f.size / 1024) + ' KB）') : '未选择文件';
+  $('otaProgress').value = 0;
+});
+
+$('uploadOta').addEventListener('click', () => {
+  const file = $('otaFile').files[0];
+  if (!file) return toast('请先选择 .bin 固件文件', 'bad');
+  if (!/\.bin$/i.test(file.name)) return toast('请选择 .bin 固件文件', 'bad');
+  if (!confirm('确定上传并升级固件吗？上传完成后设备会自动重启。')) return;
+
+  const btn = $('uploadOta');
+  btn.disabled = true;
+  $('otaProgress').value = 0;
+  $('otaStatus').textContent = '正在上传：0%';
+
+  const fd = new FormData();
+  fd.append('firmware', file, file.name);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/ota');
+  xhr.timeout = 180000;
+
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    const pct = Math.round(e.loaded / e.total * 100);
+    $('otaProgress').value = pct;
+    $('otaStatus').textContent = '正在上传：' + pct + '%（' +
+      Math.round(e.loaded / 1024) + ' / ' + Math.round(e.total / 1024) + ' KB）';
+  };
+
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch (e) {}
+    if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+      $('otaProgress').value = 100;
+      $('otaStatus').textContent = '升级成功，设备正在重启，约 6 秒后自动刷新…';
+      toast('OTA 升级成功，设备重启中', 'ok');
+      setTimeout(() => location.reload(), 6000);
+    } else {
+      const msg = data.error || ('HTTP ' + xhr.status);
+      $('otaStatus').textContent = '升级失败：' + msg;
+      toast('OTA 升级失败：' + msg, 'bad');
+      btn.disabled = false;
+    }
+  };
+  xhr.onerror = () => {
+    $('otaStatus').textContent = '上传中断或连接失败';
+    toast('OTA 上传中断', 'bad');
+    btn.disabled = false;
+  };
+  xhr.ontimeout = () => {
+    $('otaStatus').textContent = '上传超时';
+    toast('OTA 上传超时', 'bad');
+    btn.disabled = false;
+  };
+
+  xhr.send(fd);
+});
 
 $('scanI2c').addEventListener('click', async () => {
   try {
@@ -453,7 +534,7 @@ window.addEventListener('resize', drawChart);
 drawChart();
 pollStatus();
 loadLogs();
-setInterval(loadLogs, 3000);
+setInterval(loadLogs, 1000);
 </script>
 </body>
 </html>
